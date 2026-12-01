@@ -518,6 +518,9 @@ def iecdf(x: np.ndarray, p: np.ndarray, method: str = "inverted_cdf", **kwargs):
         # Although it is slightly akward for the sake of efficiency we refer to IECDF.
         iecdf = IECDF(x)
         return iecdf(p)
+    elif method == "linear" and not kwargs:
+        y = np.sort(x)
+        return np.interp(p, np.linspace(0.0, 1.0, y.size), y)
     else:
         return np.quantile(x, p, method=method, **kwargs)
 
@@ -640,8 +643,8 @@ def quantile_map_non_parametically_with_constant_extrapolation(
 
     vals_under = vals < (x_min := x.min())
     vals_above = vals > (x_max := x.max())
-    correction_zero_and_one = np.array([np.min(y), np.max(y)]) - np.array(
-        [x_min, x_max]
+    correction_zero_and_one = (
+        np.array([np.min(y), np.max(y)]) - np.array([x_min, x_max])
     )  # iecdf(y, np.array([0, 1]), method = "linear") - iecdf(x, np.array([0,1]), method = "linear")
 
     mapped_vals[vals_under] = vals[vals_under] + correction_zero_and_one[0]
