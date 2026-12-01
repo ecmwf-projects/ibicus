@@ -591,11 +591,28 @@ class ISIMIP(Debiaser):
             else:
                 annual_trend = np.zeros_like(unique_years, dtype=x.dtype)
         else:
-            annual_trend = slope * t_centered
+            annual_trend = np.zeros_like(unique_years, dtype=x.dtype)
 
         trend = annual_trend[inverse_indices]
         x = x - trend
         return x, trend
+
+    def _step4_randomize_values_between_lower_threshold_and_bound(self, vals):
+        mask_vals_beyond_lower_threshold = (
+            self._get_mask_for_values_beyond_lower_threshold(vals)
+        )
+        randomised_values_between_threshold_and_bound = np.sort(
+            np.random.uniform(
+                size=mask_vals_beyond_lower_threshold.sum(),
+                low=self.lower_bound,
+                high=self.lower_threshold,
+            )
+        )
+        vals[mask_vals_beyond_lower_threshold] = sort_array_like_another_one(
+            randomised_values_between_threshold_and_bound,
+            vals[mask_vals_beyond_lower_threshold],
+        )
+        return vals
 
     def _step4_randomize_values_between_upper_threshold_and_bound(self, vals):
         mask_vals_beyond_upper_threshold = (
@@ -785,6 +802,7 @@ class ISIMIP(Debiaser):
         return mask
 
     def _step6_fit_good_enough(self, data, distribution, fit):
+        data = np.sort(data)
         n = data.size
         cdf_vals = distribution.cdf(data, *fit)
         d_plus = (np.arange(1.0, n + 1) / n - cdf_vals).max()
@@ -1147,15 +1165,13 @@ class ISIMIP(Debiaser):
             if (
                 any(mask_for_values_between_thresholds_obs_hist) > 0
                 and (
-                    values_between_thresholds_cm_hist := self._get_values_between_thresholds(
-                        cm_hist
-                    )
+                    values_between_thresholds_cm_hist
+                    := self._get_values_between_thresholds(cm_hist)
                 ).size
                 > 0
                 and (
-                    values_between_thresholds_cm_future := self._get_values_between_thresholds(
-                        cm_future
-                    )
+                    values_between_thresholds_cm_future
+                    := self._get_values_between_thresholds(cm_future)
                 ).size
                 > 0
             ):
@@ -1251,9 +1267,8 @@ class ISIMIP(Debiaser):
         # Calculate values between bounds (if any are to be calculated) and there is anything to map to
         if any(mask_for_entries_not_set_to_either_bound):
             if (
-                values_between_thresholds_obs_future_sorted := self._get_values_between_thresholds(
-                    obs_future_sorted
-                )
+                values_between_thresholds_obs_future_sorted
+                := self._get_values_between_thresholds(obs_future_sorted)
             ).size > 0:
                 mapped_vals[mask_for_entries_not_set_to_either_bound] = (
                     self._step6_adjust_values_between_thresholds(
@@ -1428,10 +1443,10 @@ class ISIMIP(Debiaser):
         obs: np.ndarray,
         cm_hist: np.ndarray,
         cm_future: np.ndarray,
-        time_obs: np.ndarray | None = None,
-        time_cm_hist: np.ndarray | None = None,
-        time_cm_future: np.ndarray | None = None,
-        _precomputed: dict | None = None,
+        time_obs: Optional[np.ndarray] = None,
+        time_cm_hist: Optional[np.ndarray] = None,
+        time_cm_future: Optional[np.ndarray] = None,
+        _precomputed: Optional[dict] = None,
     ) -> np.ndarray:
         if _precomputed is None:
             _precomputed = self._precompute_time_and_windows(
@@ -1505,6 +1520,7 @@ class ISIMIP(Debiaser):
         parallel=False,
         nr_processes=4,
         failsafe=False,
+        time_first=True,
         **kwargs,
     ):
         self.__attrs_post_init__()
@@ -1516,10 +1532,22 @@ class ISIMIP(Debiaser):
             and cm_hist.ndim == 3
             and cm_future.ndim == 3
         ):
+            if time_first:
+                obs_1d, cm_hist_1d, cm_future_1d = (
+                    obs[:, 0, 0],
+                    cm_hist[:, 0, 0],
+                    cm_future[:, 0, 0],
+                )
+            else:
+                obs_1d, cm_hist_1d, cm_future_1d = (
+                    obs[0, 0, :],
+                    cm_hist[0, 0, :],
+                    cm_future[0, 0, :],
+                )
             kwargs["_precomputed"] = self._precompute_time_and_windows(
-                obs[:, 0, 0],
-                cm_hist[:, 0, 0],
-                cm_future[:, 0, 0],
+                obs_1d,
+                cm_hist_1d,
+                cm_future_1d,
                 time_obs=kwargs.get("time_obs"),
                 time_cm_hist=kwargs.get("time_cm_hist"),
                 time_cm_future=kwargs.get("time_cm_future"),
@@ -1532,5 +1560,6 @@ class ISIMIP(Debiaser):
             parallel=parallel,
             nr_processes=nr_processes,
             failsafe=failsafe,
+            time_first=time_first,
             **kwargs,
         )

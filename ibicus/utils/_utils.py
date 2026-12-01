@@ -25,10 +25,11 @@ def get_yearly_means(x: np.ndarray, years: np.ndarray) -> np.ndarray:
 
 
 def get_years_and_yearly_means(x: np.ndarray, years: np.ndarray) -> np.ndarray:
-    """Gets an array of yearly means of a timeseries x where each value has a corresponding year in years."""
-    _, inverse = np.unique(years, return_inverse=True)
+    """Gets an array of unique years and one of yearly means of a timeseries x where each value has a corresponding year in years."""
+    unique_years, inverse = np.unique(years, return_inverse=True)
     inverse = inverse.ravel()
-    return np.bincount(inverse, weights=x) / np.bincount(inverse)
+    yearly_means = np.bincount(inverse, weights=x) / np.bincount(inverse)
+    return unique_years, yearly_means
 
 
 def threshold_cdf_vals(
