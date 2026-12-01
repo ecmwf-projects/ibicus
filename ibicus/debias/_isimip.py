@@ -22,8 +22,6 @@ from ..utils import (
     day_of_year,
     ecdf,
     get_library_logger,
-    get_mask_for_unique_subarray,
-    get_years_and_yearly_means,
     iecdf,
     infer_and_create_time_arrays_if_not_given,
     interp_sorted_cdf_vals_on_given_length,
@@ -564,37 +562,40 @@ class ISIMIP(Debiaser):
         return x
 
     def _step3_remove_trend(self, x, years):
-        # Calculate annual trend
-        unique_years, annual_means = get_years_and_yearly_means(x, years)
-        regression = scipy.stats.linregress(unique_years, annual_means)
-        if regression.pvalue < 0.05 and self.detrending_with_significance_test:
-            annual_trend = regression.slope * (unique_years - np.mean(unique_years))
-        else:
-            annual_trend = np.zeros(years.size, dtype=x.dtype)
+        unique_years, inverse_indices = np.unique(years, return_inverse=True)
+        inverse_indices = inverse_indices.ravel()
+        annual_means = np.bincount(inverse_indices, weights=x) / np.bincount(
+            inverse_indices
+        )
 
-        # Map annual trend onto daily resolution
-        trend = np.zeros_like(x)
-        for index_unique_year, unique_year in enumerate(unique_years):
-            trend[years == unique_year] = annual_trend[index_unique_year]
+        t_centered = unique_years - unique_years.mean()
+        y_centered = annual_means - annual_means.mean()
+        ss_tt = np.dot(t_centered, t_centered)
+        ss_ty = np.dot(t_centered, y_centered)
+        slope = ss_ty / ss_tt if ss_tt > 0 else 0.0
+
+        if self.detrending_with_significance_test:
+            ss_yy = np.dot(y_centered, y_centered)
+            df = unique_years.size - 2
+            r2 = (ss_ty * ss_ty) / (ss_tt * ss_yy) if (ss_tt > 0 and ss_yy > 0) else 0.0
+            if r2 >= 1.0:
+                pvalue = 0.0
+            elif r2 <= 0.0 or df <= 0:
+                pvalue = 1.0
+            else:
+                t2 = df * r2 / (1.0 - r2)
+                pvalue = scipy.special.betainc(0.5 * df, 0.5, df / (df + t2))
+
+            if pvalue < 0.05:
+                annual_trend = slope * t_centered
+            else:
+                annual_trend = np.zeros_like(unique_years, dtype=x.dtype)
+        else:
+            annual_trend = slope * t_centered
+
+        trend = annual_trend[inverse_indices]
         x = x - trend
         return x, trend
-
-    def _step4_randomize_values_between_lower_threshold_and_bound(self, vals):
-        mask_vals_beyond_lower_threshold = (
-            self._get_mask_for_values_beyond_lower_threshold(vals)
-        )
-        randomised_values_between_threshold_and_bound = np.sort(
-            np.random.uniform(
-                size=mask_vals_beyond_lower_threshold.sum(),
-                low=self.lower_bound,
-                high=self.lower_threshold,
-            )
-        )
-        vals[mask_vals_beyond_lower_threshold] = sort_array_like_another_one(
-            randomised_values_between_threshold_and_bound,
-            vals[mask_vals_beyond_lower_threshold],
-        )
-        return vals
 
     def _step4_randomize_values_between_upper_threshold_and_bound(self, vals):
         mask_vals_beyond_upper_threshold = (
@@ -784,7 +785,11 @@ class ISIMIP(Debiaser):
         return mask
 
     def _step6_fit_good_enough(self, data, distribution, fit):
-        ks_statistic = scipy.stats.kstest(data, distribution.cdf, args=fit)[0]
+        n = data.size
+        cdf_vals = distribution.cdf(data, *fit)
+        d_plus = (np.arange(1.0, n + 1) / n - cdf_vals).max()
+        d_minus = (cdf_vals - np.arange(0.0, n) / n).max()
+        ks_statistic = max(d_plus, d_minus)
         return ks_statistic <= self.ks_fit_threshold
 
     def _step6_adjust_values_between_thresholds(
@@ -1319,15 +1324,15 @@ class ISIMIP(Debiaser):
         # Step 1 & 8 are outside the running window iteration
         return cm_future
 
-    def apply_location(
+    def _precompute_time_and_windows(
         self,
-        obs: np.ndarray,
-        cm_hist: np.ndarray,
-        cm_future: np.ndarray,
+        obs_1d: np.ndarray,
+        cm_hist_1d: np.ndarray,
+        cm_future_1d: np.ndarray,
         time_obs: Optional[np.ndarray] = None,
         time_cm_hist: Optional[np.ndarray] = None,
         time_cm_future: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
+    ) -> dict:
         if time_obs is None or time_cm_hist is None or time_cm_future is None:
             warnings.warn(
                 """ISIMIP runs without time-information for at least one of obs, cm_hist or cm_future.
@@ -1341,30 +1346,23 @@ class ISIMIP(Debiaser):
                 time_cm_hist,
                 time_cm_future,
             ) = infer_and_create_time_arrays_if_not_given(
-                obs, cm_hist, cm_future, time_obs, time_cm_hist, time_cm_future
+                obs_1d, cm_hist_1d, cm_future_1d, time_obs, time_cm_hist, time_cm_future
             )
 
         check_time_information_and_raise_error(
-            obs, cm_hist, cm_future, time_obs, time_cm_hist, time_cm_future
+            obs_1d, cm_hist_1d, cm_future_1d, time_obs, time_cm_hist, time_cm_future
         )
 
         years_obs = year(time_obs)
         years_cm_hist = year(time_cm_hist)
         years_cm_future = year(time_cm_future)
 
-        # Step 1 & 8 are outside the running window iteration
-        obs, cm_hist, cm_future, debiased_annual_cycle = self.step1(
-            obs, cm_hist, cm_future, time_obs, time_cm_hist, time_cm_future
-        )
-
         if self.running_window_mode:
             days_of_year_obs = day_of_year(time_obs)
             days_of_year_cm_hist = day_of_year(time_cm_hist)
             days_of_year_cm_future = day_of_year(time_cm_future)
 
-            debiased_cm_future = np.zeros_like(cm_future)
-
-            # Main iteration
+            window_slices = []
             for window_center, indices_bias_corrected_values in self.running_window.use(
                 days_of_year_cm_future
             ):
@@ -1379,42 +1377,116 @@ class ISIMIP(Debiaser):
                         days_of_year_cm_future, window_center
                     )
                 )
-
-                debiased_cm_future[
-                    indices_bias_corrected_values
-                ] = self._apply_on_window(
-                    obs_hist=obs[indices_window_obs],
-                    cm_hist=cm_hist[indices_window_cm_hist],
-                    cm_future=cm_future[indices_window_cm_future],
-                    years_obs_hist=years_obs[indices_window_obs],
-                    years_cm_hist=years_cm_hist[indices_window_cm_hist],
-                    years_cm_future=years_cm_future[indices_window_cm_future],
-                )[
-                    np.logical_and(
-                        np.isin(
-                            indices_window_cm_future, indices_bias_corrected_values
-                        ),
-                        get_mask_for_unique_subarray(indices_window_cm_future),
+                # indices_window_cm_future comes from np.where(...)[0], so it is already sorted & unique
+                mask_in_window = np.isin(
+                    indices_window_cm_future,
+                    indices_bias_corrected_values,
+                    assume_unique=True,
+                )
+                window_slices.append(
+                    (
+                        indices_bias_corrected_values,
+                        indices_window_obs,
+                        indices_window_cm_hist,
+                        indices_window_cm_future,
+                        years_obs[indices_window_obs],
+                        years_cm_hist[indices_window_cm_hist],
+                        years_cm_future[indices_window_cm_future],
+                        mask_in_window,
                     )
-                ]
+                )
         else:
             months_obs = month(time_obs)
             months_cm_hist = month(time_cm_hist)
             months_cm_future = month(time_cm_future)
 
-            debiased_cm_future = np.zeros_like(cm_future)
+            window_slices = []
             for i_month in range(1, 13):
                 mask_i_month_in_obs = months_obs == i_month
                 mask_i_month_in_cm_hist = months_cm_hist == i_month
                 mask_i_month_in_cm_future = months_cm_future == i_month
+                window_slices.append(
+                    (
+                        mask_i_month_in_obs,
+                        mask_i_month_in_cm_hist,
+                        mask_i_month_in_cm_future,
+                        years_obs[mask_i_month_in_obs],
+                        years_cm_hist[mask_i_month_in_cm_hist],
+                        years_cm_future[mask_i_month_in_cm_future],
+                    )
+                )
 
+        return {
+            "time_obs": time_obs,
+            "time_cm_hist": time_cm_hist,
+            "time_cm_future": time_cm_future,
+            "window_slices": window_slices,
+        }
+
+    def apply_location(
+        self,
+        obs: np.ndarray,
+        cm_hist: np.ndarray,
+        cm_future: np.ndarray,
+        time_obs: np.ndarray | None = None,
+        time_cm_hist: np.ndarray | None = None,
+        time_cm_future: np.ndarray | None = None,
+        _precomputed: dict | None = None,
+    ) -> np.ndarray:
+        if _precomputed is None:
+            _precomputed = self._precompute_time_and_windows(
+                obs, cm_hist, cm_future, time_obs, time_cm_hist, time_cm_future
+            )
+
+        time_obs = _precomputed["time_obs"]
+        time_cm_hist = _precomputed["time_cm_hist"]
+        time_cm_future = _precomputed["time_cm_future"]
+        window_slices = _precomputed["window_slices"]
+
+        # Step 1 & 8 are outside the running window iteration
+        obs, cm_hist, cm_future, debiased_annual_cycle = self.step1(
+            obs, cm_hist, cm_future, time_obs, time_cm_hist, time_cm_future
+        )
+
+        debiased_cm_future = np.zeros_like(cm_future)
+
+        if self.running_window_mode:
+            for (
+                indices_bias_corrected_values,
+                indices_window_obs,
+                indices_window_cm_hist,
+                indices_window_cm_future,
+                years_obs_win,
+                years_cm_hist_win,
+                years_cm_future_win,
+                mask_in_window,
+            ) in window_slices:
+                debiased_cm_future[indices_bias_corrected_values] = (
+                    self._apply_on_window(
+                        obs_hist=obs[indices_window_obs],
+                        cm_hist=cm_hist[indices_window_cm_hist],
+                        cm_future=cm_future[indices_window_cm_future],
+                        years_obs_hist=years_obs_win,
+                        years_cm_hist=years_cm_hist_win,
+                        years_cm_future=years_cm_future_win,
+                    )[mask_in_window]
+                )
+        else:
+            for (
+                mask_i_month_in_obs,
+                mask_i_month_in_cm_hist,
+                mask_i_month_in_cm_future,
+                years_obs_m,
+                years_cm_hist_m,
+                years_cm_future_m,
+            ) in window_slices:
                 debiased_cm_future[mask_i_month_in_cm_future] = self._apply_on_window(
                     obs_hist=obs[mask_i_month_in_obs],
                     cm_hist=cm_hist[mask_i_month_in_cm_hist],
                     cm_future=cm_future[mask_i_month_in_cm_future],
-                    years_obs_hist=years_obs[mask_i_month_in_obs],
-                    years_cm_hist=years_cm_hist[mask_i_month_in_cm_hist],
-                    years_cm_future=years_cm_future[mask_i_month_in_cm_future],
+                    years_obs_hist=years_obs_m,
+                    years_cm_hist=years_cm_hist_m,
+                    years_cm_future=years_cm_future_m,
                 )
 
         # Step 1 & 8 are outside the running window iteration
@@ -1423,3 +1495,42 @@ class ISIMIP(Debiaser):
         )
 
         return debiased_cm_future
+
+    def apply(
+        self,
+        obs,
+        cm_hist,
+        cm_future,
+        progressbar=True,
+        parallel=False,
+        nr_processes=4,
+        failsafe=False,
+        **kwargs,
+    ):
+        self.__attrs_post_init__()
+        if (
+            isinstance(obs, np.ndarray)
+            and isinstance(cm_hist, np.ndarray)
+            and isinstance(cm_future, np.ndarray)
+            and obs.ndim == 3
+            and cm_hist.ndim == 3
+            and cm_future.ndim == 3
+        ):
+            kwargs["_precomputed"] = self._precompute_time_and_windows(
+                obs[:, 0, 0],
+                cm_hist[:, 0, 0],
+                cm_future[:, 0, 0],
+                time_obs=kwargs.get("time_obs"),
+                time_cm_hist=kwargs.get("time_cm_hist"),
+                time_cm_future=kwargs.get("time_cm_future"),
+            )
+        return super().apply(
+            obs,
+            cm_hist,
+            cm_future,
+            progressbar=progressbar,
+            parallel=parallel,
+            nr_processes=nr_processes,
+            failsafe=failsafe,
+            **kwargs,
+        )
