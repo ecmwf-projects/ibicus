@@ -199,21 +199,27 @@ class RunningWindowOverYears:
             if self.returns == "years":
                 yield years_to_adjust, years_in_window
             elif self.returns == "mask":
-                yield RunningWindowOverYears.get_if_in_chosen_years(
-                    years_to_adjust, years
-                ), RunningWindowOverYears.get_if_in_chosen_years(years_in_window, years)
-            elif self.returns == "indices":
-                yield np.where(
+                yield (
                     RunningWindowOverYears.get_if_in_chosen_years(
                         years_to_adjust, years
-                    )
-                )[0], np.where(
+                    ),
                     RunningWindowOverYears.get_if_in_chosen_years(
                         years_in_window, years
-                    )
-                )[
-                    0
-                ]
+                    ),
+                )
+            elif self.returns == "indices":
+                yield (
+                    np.where(
+                        RunningWindowOverYears.get_if_in_chosen_years(
+                            years_to_adjust, years
+                        )
+                    )[0],
+                    np.where(
+                        RunningWindowOverYears.get_if_in_chosen_years(
+                            years_in_window, years
+                        )
+                    )[0],
+                )
             else:
                 raise ValueError(
                     'self.returns needs to be one of ["years", "indices", "mask"]'
